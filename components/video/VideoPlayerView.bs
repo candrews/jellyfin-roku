@@ -17,6 +17,8 @@ import "pkg:/source/utils/config.bs"
 import "pkg:/source/utils/misc.bs"
 
 const REPLAY_RETRIES = 3
+' How long a direct play stream that has not started yet may buffer without progress before we transcode instead
+const DIRECT_PLAY_STARTUP_STALL_SECONDS = 90
 const BUFFERING_LOGO_RIGHT_PADDING = 30
 const ACCEPTED_DURATION_DELTA = 30
 
@@ -127,6 +129,7 @@ sub init()
     m.bufferCheckTimer.duration = 30
     m.playbackRetries = 0 ' Track retry attempts for buffering failures
     m.lastBufferError = 0 ' Timestamp of last buffering error
+    m.lastBufferProgress = 0 ' Timestamp of the last time the buffering percentage went up
 
     if m.global.session.user.settings["ui.design.hideclock"] = true
         clockNode = findNodeBySubtype(m.top, "clock")
@@ -1505,6 +1508,9 @@ sub onState(msg)
     ' When buffering, start timer to monitor buffering process
     if isStringEqual(m.top.state, MediaPlaybackState.BUFFERING) and m.bufferCheckTimer <> invalid
         startSpinnerWithPercent(0)
+        ' Each buffering run starts again from 0%
+        m.bufferPercentage = 0
+        m.lastBufferProgress = CreateObject("roDateTime").AsSeconds()
         ' start timer
         if m.attemptDirectPlaySetting and not m.top.content.live
             m.bufferStuckTimer.control = "start"
@@ -1556,17 +1562,11 @@ sub onState(msg)
             return
 
         else
-            ' Reset retry counter if more than 30 seconds have passed since last error
-            currentTime = CreateObject("roDateTime").AsSeconds()
-            if m.playbackRetries > 0 and (currentTime - m.lastBufferError) > 30
-                print "Playback stabilized - resetting retry count from " + m.playbackRetries.ToStr()
-                m.playbackRetries = 0
-            end if
-
-            ' Attempt to retry playback up to REPLAY_RETRIES times before showing error
+            ' Attempt to retry playback up to REPLAY_RETRIES times before showing error.
+            ' The retry count is reset once playback reaches the playing state.
             if m.playbackRetries < REPLAY_RETRIES
                 m.playbackRetries = m.playbackRetries + 1
-                m.lastBufferError = currentTime
+                m.lastBufferError = CreateObject("roDateTime").AsSeconds()
                 print "Player error encountered - retry attempt " + m.playbackRetries.ToStr() + " of " + REPLAY_RETRIES.ToStr()
                 ' Stop and restart playback from current position
                 currentPosition = m.top.position
@@ -1792,52 +1792,79 @@ sub bufferCheck(msg)
         return
     end if
 
-    if m.top.bufferingStatus <> invalid
-        ' Check that the buffering percentage is increasing
-        if m.top.bufferingStatus["percentage"] > m.bufferPercentage
-            m.bufferPercentage = m.top.bufferingStatus["percentage"]
-            ' Reset retry counter if buffering is progressing
-            if m.playbackRetries > 0
-                m.playbackRetries = 0
-                m.bufferCheckTimer.duration = 30
-            end if
-        else if m.top.content.live = true
-            m.top.callFunc("refresh")
-        else
-            ' Reset retry counter if more than 30 seconds have passed since last error
-            currentTime = CreateObject("roDateTime").AsSeconds()
-            if m.playbackRetries > 0 and (currentTime - m.lastBufferError) > 30
-                print "Buffer stabilized - resetting retry count from " + m.playbackRetries.ToStr()
-                m.playbackRetries = 0
-                m.bufferCheckTimer.duration = 30
-            end if
+    if m.top.bufferingStatus = invalid then return
 
-            ' Attempt to retry playback up to REPLAY_RETRIES times
-            if m.playbackRetries < REPLAY_RETRIES
-                m.playbackRetries = m.playbackRetries + 1
-                m.lastBufferError = currentTime
-                print "Buffering stalled - retry attempt " + m.playbackRetries.ToStr() + " of " + REPLAY_RETRIES.ToStr()
+    currentTime = CreateObject("roDateTime").AsSeconds()
 
-                ' Extend buffer check duration for subsequent retries to allow more time
-                m.bufferCheckTimer.duration = 30 + (m.playbackRetries * 15)
-
-                ' Stop and restart playback from current position
-                currentPosition = m.top.position
-                m.top.control = VideoControl.STOP
-                m.top.seek = currentPosition
-                m.top.control = VideoControl.PLAY
-            else
-                ' All retries exhausted, show error
-                print "Buffering failed after " + REPLAY_RETRIES.ToStr() + " retry attempts"
-                showPlaybackErrorDialog(tr("There was an error retrieving the data for this item from the server."))
-
-                ' Stop playback and exit player
-                m.top.control = VideoControl.STOP
-                m.top.backPressed = true
-            end if
-        end if
+    ' Check that the buffering percentage is increasing
+    if m.top.bufferingStatus["percentage"] > m.bufferPercentage
+        m.bufferPercentage = m.top.bufferingStatus["percentage"]
+        m.lastBufferProgress = currentTime
+        return
     end if
 
+    if m.top.content.live = true
+        m.top.callFunc("refresh")
+        return
+    end if
+
+    ' Before a direct play stream has started, Roku's player can sit at the same percentage for a long
+    ' time while it loads the container's index (e.g. a large Matroska Cues element). Restarting the
+    ' stream throws that work away and starts the load over, so give it time, then transcode instead.
+    if not m.playReported and not m.isTranscoded
+        if currentTime - m.lastBufferProgress < DIRECT_PLAY_STARTUP_STALL_SECONDS then return
+
+        print "Direct play buffering stalled for " + (currentTime - m.lastBufferProgress).ToStr() + " seconds before playback started - transcoding instead"
+        m.bufferCheckTimer.control = "stop"
+        m.bufferCheckTimer.unobserveField("fire")
+        transcodeAfterDirectPlayFailure(tr("Roku's video player got stuck buffering video"))
+        return
+    end if
+
+    ' Attempt to retry playback up to REPLAY_RETRIES times.
+    ' The retry count is reset once playback reaches the playing state.
+    if m.playbackRetries < REPLAY_RETRIES
+        m.playbackRetries = m.playbackRetries + 1
+        m.lastBufferError = currentTime
+        print "Buffering stalled - retry attempt " + m.playbackRetries.ToStr() + " of " + REPLAY_RETRIES.ToStr()
+
+        ' Extend buffer check duration for subsequent retries to allow more time
+        m.bufferCheckTimer.duration = 30 + (m.playbackRetries * 15)
+
+        ' Stop and restart playback from current position
+        currentPosition = m.top.position
+        m.top.control = VideoControl.STOP
+        m.top.seek = currentPosition
+        m.top.control = VideoControl.PLAY
+    else
+        ' All retries exhausted, show error
+        print "Buffering failed after " + REPLAY_RETRIES.ToStr() + " retry attempts"
+        showPlaybackErrorDialog(tr("There was an error retrieving the data for this item from the server."))
+
+        ' Stop playback and exit player
+        m.top.control = VideoControl.STOP
+        m.top.backPressed = true
+    end if
+
+end sub
+
+' transcodeAfterDirectPlayFailure: Stop the direct play stream and load the item again, asking the server to transcode it
+'
+' @param {string} reason - why direct play failed, shown as the transcode reason
+sub transcodeAfterDirectPlayFailure(reason as string)
+    if isStringEqual(PlaybackMethod.PLAYNORMALLY, m.global.queueManager.callFunc("getForceTranscode"))
+        m.global.queueManager.callFunc("setForceTranscode", PlaybackMethod.FORCETRANSCODEALLOWREMUX)
+    else if isStringEqual(PlaybackMethod.FORCETRANSCODEALLOWREMUX, m.global.queueManager.callFunc("getForceTranscode"))
+        m.global.queueManager.callFunc("setForceTranscode", PlaybackMethod.FORCETRANSCODEDISABLEREMUX)
+    end if
+
+    m.global.queueManager.callFunc("setTranscodeReason", reason)
+
+    m.top.control = VideoControl.STOP
+
+    m.LoadMetaDataTask.mustTranscode = true
+    m.LoadMetaDataTask.observeField("content", "onVideoContentLoaded")
+    m.LoadMetaDataTask.control = TaskControl.RUN
 end sub
 
 ' stateAllowsOSD: Check if current video state allows showing the OSD
