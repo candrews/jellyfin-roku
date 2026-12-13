@@ -128,7 +128,6 @@ sub init()
     m.playReported = false
     m.bufferCheckTimer.duration = 30
     m.playbackRetries = 0 ' Track retry attempts for buffering failures
-    m.lastBufferError = 0 ' Timestamp of last buffering error
     m.lastBufferProgress = 0 ' Timestamp of the last time the buffering percentage went up
 
     if m.global.session.user.settings["ui.design.hideclock"] = true
@@ -1468,20 +1467,7 @@ sub bufferStuckAt100Check()
             m.bufferStuckTimer.control = "stop"
             m.bufferStuckTimer.unobserveField("fire")
 
-            if isStringEqual(PlaybackMethod.PLAYNORMALLY, m.global.queueManager.callFunc("getForceTranscode"))
-                m.global.queueManager.callFunc("setForceTranscode", PlaybackMethod.FORCETRANSCODEALLOWREMUX)
-            else if isStringEqual(PlaybackMethod.FORCETRANSCODEALLOWREMUX, m.global.queueManager.callFunc("getForceTranscode"))
-                m.global.queueManager.callFunc("setForceTranscode", PlaybackMethod.FORCETRANSCODEDISABLEREMUX)
-            end if
-
-            m.global.queueManager.callFunc("setTranscodeReason", tr("Roku's video player got stuck buffering video"))
-
-            ' Stop playback and exit player
-            m.top.control = VideoControl.STOP
-
-            m.LoadMetaDataTask.mustTranscode = true
-            m.LoadMetaDataTask.observeField("content", "onVideoContentLoaded")
-            m.LoadMetaDataTask.control = TaskControl.RUN
+            transcodeAfterDirectPlayFailure(tr("Roku's video player got stuck buffering video"))
             return
         end if
 
@@ -1545,20 +1531,7 @@ sub onState(msg)
             end if
 
         else if not m.playReported and m.attemptDirectPlaySetting and not m.isTranscoded
-            if isStringEqual(PlaybackMethod.PLAYNORMALLY, m.global.queueManager.callFunc("getForceTranscode"))
-                m.global.queueManager.callFunc("setForceTranscode", PlaybackMethod.FORCETRANSCODEALLOWREMUX)
-            else if isStringEqual(PlaybackMethod.FORCETRANSCODEALLOWREMUX, m.global.queueManager.callFunc("getForceTranscode"))
-                m.global.queueManager.callFunc("setForceTranscode", PlaybackMethod.FORCETRANSCODEDISABLEREMUX)
-            end if
-
-            m.global.queueManager.callFunc("setTranscodeReason", `${tr("Roku's video player threw the following error")}: ${m.top.errorStr}`)
-
-            ' Stop playback and exit player
-            m.top.control = VideoControl.STOP
-
-            m.LoadMetaDataTask.mustTranscode = true
-            m.LoadMetaDataTask.observeField("content", "onVideoContentLoaded")
-            m.LoadMetaDataTask.control = TaskControl.RUN
+            transcodeAfterDirectPlayFailure(`${tr("Roku's video player threw the following error")}: ${m.top.errorStr}`)
             return
 
         else
@@ -1566,7 +1539,6 @@ sub onState(msg)
             ' The retry count is reset once playback reaches the playing state.
             if m.playbackRetries < REPLAY_RETRIES
                 m.playbackRetries = m.playbackRetries + 1
-                m.lastBufferError = CreateObject("roDateTime").AsSeconds()
                 print "Player error encountered - retry attempt " + m.playbackRetries.ToStr() + " of " + REPLAY_RETRIES.ToStr()
                 ' Stop and restart playback from current position
                 currentPosition = m.top.position
@@ -1712,20 +1684,7 @@ sub playbackCheck()
     if not m.isTranscoded
         startSpinnerWithPercent(0)
 
-        if isStringEqual(PlaybackMethod.PLAYNORMALLY, m.global.queueManager.callFunc("getForceTranscode"))
-            m.global.queueManager.callFunc("setForceTranscode", PlaybackMethod.FORCETRANSCODEALLOWREMUX)
-        else if isStringEqual(PlaybackMethod.FORCETRANSCODEALLOWREMUX, m.global.queueManager.callFunc("getForceTranscode"))
-            m.global.queueManager.callFunc("setForceTranscode", PlaybackMethod.FORCETRANSCODEDISABLEREMUX)
-        end if
-
-        m.global.queueManager.callFunc("setTranscodeReason", tr("Roku thought it could direct play this media, but playback never started."))
-
-        ' Stop playback and exit player
-        m.top.control = VideoControl.STOP
-
-        m.LoadMetaDataTask.mustTranscode = true
-        m.LoadMetaDataTask.observeField("content", "onVideoContentLoaded")
-        m.LoadMetaDataTask.control = TaskControl.RUN
+        transcodeAfterDirectPlayFailure(tr("Roku thought it could direct play this media, but playback never started."))
         return
     end if
 end sub
@@ -1825,7 +1784,6 @@ sub bufferCheck(msg)
     ' The retry count is reset once playback reaches the playing state.
     if m.playbackRetries < REPLAY_RETRIES
         m.playbackRetries = m.playbackRetries + 1
-        m.lastBufferError = currentTime
         print "Buffering stalled - retry attempt " + m.playbackRetries.ToStr() + " of " + REPLAY_RETRIES.ToStr()
 
         ' Extend buffer check duration for subsequent retries to allow more time
